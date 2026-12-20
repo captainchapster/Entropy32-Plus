@@ -68,7 +68,7 @@ I have included a custom designed basic case which you can 3d print to protect y
 | `entropy32_plus.ino` | Main firmware — state machine, entropy capture, and UI logic |
 | `sha256.h` / `sha256.cpp` | SHA-256 implementation used to condition raw entropy |
 | `bip39_wordlist.h` | BIP39 English wordlist, compiled into firmware |
-| `button.h` | Button input handling |
+| `button.h` | Button state struct used by the debounce logic |
 | `logo_bitmap.h` | Boot splash bitmap, compiled into firmware |
 | `tools/english.txt` | Source BIP39 wordlist |
 | `tools/generate_wordlist.py` | Script to regenerate `bip39_wordlist.h` from `english.txt` |
@@ -95,11 +95,11 @@ A freshly fabricated board has a blank ATmega328P — there's no bootloader on i
 
 ## Flash footprint
 
-Geiger pulse capture, the SP 800-90B runtime health tests, SHA-256 conditioning, the full BIP39 wordlist, the OLED driver, and the entire menu/boot UI all fit on the ATmega328P's 32KB of flash — with 486 bytes to spare:
+Geiger pulse capture, the SP 800-90B runtime health tests, SHA-256 conditioning, the full BIP39 wordlist, the OLED driver, and the entire menu/boot UI all fit on the ATmega328P's 32KB of flash — with 292 bytes to spare (Arduino Nano, ATmega328P old-bootloader profile; avr-gcc 7.3.0, Arduino AVR core 1.8.7):
 
 ```
-Sketch uses 30234 bytes (98%) of program storage space. Maximum is 30720 bytes.
-Global variables use 1061 bytes (51%) of dynamic memory, leaving 987 bytes for local variables. Maximum is 2048 bytes.
+Sketch uses 30428 bytes (99%) of program storage space. Maximum is 30720 bytes.
+Global variables use 1059 bytes (51%) of dynamic memory, leaving 989 bytes for local variables. Maximum is 2048 bytes.
 ```
 
 Breakdown of where it all goes, pulled from the compiled `.elf` with `avr-size`/`avr-nm`:
@@ -107,8 +107,8 @@ Breakdown of where it all goes, pulled from the compiled `.elf` with `avr-size`/
 | Symbol | Bytes | What it is |
 |---|---|---|
 | `BIP39_WORDLIST_BLOB` | 13,117 | The official 2048-word BIP39 English wordlist |
-| `main` (loop + inlined UI code) | 3,062 | State machine, screen drawing, menu logic |
-| `SHA256::transform` | 2,278 | The SHA-256 compression function |
+| `main` (loop + inlined UI code) | 3,074 | State machine, screen drawing, menu logic |
+| `SHA256::transform` | 2,290 | The SHA-256 compression function |
 | `vfprintf` | 948 | Pulled in by `snprintf`, used for CPM/ETA/progress formatting |
 | `u8x8_font_5x7_r` | 764 | Built-in OLED font glyph table |
 | U8x8 / TwoWire internals | ~1,100 | I2C + SSD1306 driver plumbing |
@@ -117,9 +117,11 @@ Breakdown of where it all goes, pulled from the compiled `.elf` with `avr-size`/
 
 The wordlist alone is 43% of the chip. Adafruit_GFX + Adafruit_SSD1306 don't fit alongside it — see the note in `entropy32_plus.ino` — which is why the firmware talks to the display through U8x8's text-only mode instead.
 
-## Validation
+## Health tests and entropy assessment
 
-The firmware runs the two minimal continuous health tests NIST SP 800-90B requires of a noise source at runtime — a Repetition Count Test and an Adaptive Proportion Test (see `runHealthChecks()` in `entropy32_plus.ino`) — which will halt the device rather than generate a seed if the raw source looks stuck or degraded. Runtime health tests are not the same as validating the source's entropy.
+The firmware runs the two minimal continuous health tests NIST SP 800-90B requires of a noise source at runtime — a Repetition Count Test (cutoff 21) and an Adaptive Proportion Test (512-bit window, cutoff 311), both set for a false-alarm rate of 2⁻²⁰ assuming 1 bit of min-entropy per bit (see `runHealthChecks()` in `entropy32_plus.ino`). If either trips at any point before the seed is generated, including while the seed-length menu is open, the device halts instead of generating a seed. Runtime health tests only catch a stuck or badly degraded source. They do not show that the source has enough entropy.
+
+The APT cutoff was 328 before this revision. That value came from a normal approximation with the wrong z-score: it gave a false-alarm rate of about 2⁻³³, not the 2⁻²⁰ stated, and so a less sensitive test. 311 is the exact binomial cutoff.
 
 ### Full-length entropy assessment (2,000,000 edges)
 
@@ -148,12 +150,13 @@ What this does and doesn't show:
 - Only the sequential-dataset non-IID estimators were run. The SP 800-90B restart tests were not.
 - It covers one device, one Geiger tube, one source and one environment. The enriched source ran at ~61 CPM; a background-only setup is slower, and this run says nothing about other builds or sources.
 - It is an entropy assessment, not NIST certification or formal validation.
+- Replaying the firmware's runtime health tests over the 999,999 assessed bits: the APT never trips (the highest same-value count in any window is 301, against a cutoff of 311). The RCT trips twice, on runs of 26 and 24 ones, so a device fed this exact stream would have halted twice and needed a power cycle. For fair coin flips about 0.48 such runs are expected in this many bits, so seeing two is somewhat unusual (p ≈ 0.08) but within chance. The intervals behind both runs look like ordinary decay, with no sign of double-triggering. This replay is not part of `verify_evidence.py`.
 
 The raw edges, derived bits, full tool output, manifest and SHA-256 checksums are all published in the [evidence directory](https://github.com/captainchapster/Entropy32-Recorder/tree/d126967329e564d2764d65eb4a7c00ae7588aace/entropy32_sp80090b_2026-10-03a). Running `python tools/verify_evidence.py entropy32_sp80090b_2026-10-03a` in that repository re-derives the bits from the raw edges and checks every count and hash.
 
 ### Earlier pilot (10,000 edges)
 
-Before the full-length run, a 10-hour pilot captured 10,000 edges (~17 CPM) and was derived with this repository at `311c859`. That produced 4,999 comparison bits (2,543 zeros, 2,456 ones). `ea_non_iid` assessed them at **H ≈ 0.738 bits per comparison bit** (collision estimator; compression was not run at that size). That is lower than the full-length result because the estimators' 99% confidence bounds are wide with so few samples. The source and setup details for that run were not recorded. Its [evidence directory](https://github.com/captainchapster/Entropy32-Recorder/tree/1d47487bc94c2b7c9baa2feec54d4443b60ba87c/entropy32_sp80090b_2026-09-22a) is kept for reference.
+Before the full-length run, a 10-hour pilot captured 10,000 edges (~17 CPM) and was derived with this repository at `311c859`. That produced 4,999 comparison bits (2,543 zeros, 2,456 ones). `ea_non_iid` assessed them at **H ≈ 0.738 bits per comparison bit** (collision estimator; compression was not run at that size). That is lower than the full-length result, most likely because the estimators' 99% confidence bounds are wide with so few samples. The source and setup details for that run were not recorded. Its [evidence directory](https://github.com/captainchapster/Entropy32-Recorder/tree/1d47487bc94c2b7c9baa2feec54d4443b60ba87c/entropy32_sp80090b_2026-09-22a) is kept for reference.
 
 Please verify the entropy source you intend to use; otherwise, understand that you are using the device at your own risk.
 
