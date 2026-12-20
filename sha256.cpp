@@ -51,6 +51,10 @@ void SHA256::transform(const uint8_t block[64]) {
 
   state[0]+=a; state[1]+=b; state[2]+=c; state[3]+=d;
   state[4]+=e; state[5]+=f; state[6]+=g; state[7]+=h;
+
+  // w[0..15] is a verbatim copy of the input block (the secret itself when
+  // hashing entropy), so don't leave it behind on the stack.
+  secureZero(w, sizeof(w));
 }
 
 void SHA256::update(const uint8_t* data, size_t len) {
@@ -93,4 +97,9 @@ void SHA256::finalize(uint8_t hash[32]) {
     hash[i*4+2] = (uint8_t)(state[i] >> 8);
     hash[i*4+3] = (uint8_t)(state[i]);
   }
+
+  secureZero(state, sizeof(state));
+  secureZero(buffer, sizeof(buffer));
+  bitlen = 0;
+  bufferLen = 0;
 }

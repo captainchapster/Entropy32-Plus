@@ -7,8 +7,8 @@
  *   - ATmega328P
  *   - 0.91" 128x32 OLED (SSD1306) via I2C (SDA=A4, SCL=A5)
  *   - Processed Geiger pulses (post-LM393) on D2 (INT0)
- *   - Back button  -> D4 (active LOW, internal pull-up)
- *   - Forward button -> D5 (active LOW, internal pull-up)
+ *   - Back button  -> D4 (active LOW, external 10k pull-up R3)
+ *   - Forward button -> D5 (active LOW, external 10k pull-up R6)
  *
  * Entropy method:
  *   1. Capture inter-arrival time between successive Geiger pulses.
@@ -27,7 +27,8 @@
  *   3. Run each comparison-bit through two continuous online health
  *      tests (NIST SP 800-90B 4.4.1/4.4.2 minimal tests, see
  *      runHealthChecks()) before it's added to the pool, and halt
- *      rather than generate a seed if either one trips.
+ *      rather than generate a seed if either one trips at any point
+ *      before generation (see haltIfHealthTestFailed()).
  *   4. Collect a raw pool of comparison-bits (RAW_POOL_BITS).
  *   5. Whiten/condition the raw pool with SHA-256 to remove any
  *      residual structure (dead-time correlation, count-rate drift, etc).
@@ -44,8 +45,8 @@
  *       just SP 800-22 pass/fail randomness tests) to confirm the raw
  *       pool has genuinely enough min-entropy for what you're claiming.
  *     - Consider mixing this source with a second, independently-
- *       validated entropy source (e.g. your avalanche-noise Bifurcator)
- *       before finalizing a seed for anything holding real value.
+ *       assessed entropy source (e.g. an avalanche-noise TRNG or dice
+ *       rolls) before finalizing a seed for anything holding real value.
  *     - Never transcribe a generated phrase for real funds directly off
  *       a device you haven't independently audited end-to-end.
  *
@@ -121,21 +122,27 @@ volatile bool haveFirstInterval = false;
 // catch a stuck/degraded noise source (dead sensor, jammed comparator,
 // stuck-high/low input) at runtime, not to certify entropy quality - that
 // still requires the offline SP 800-90B estimation described under
-// Validation in the README.
+// "Health tests and entropy assessment" in the README.
 //
-// Cutoffs assume a conservative claimed per-bit min-entropy H = 1 (i.e.
-// "does this still look like a fair coin flip") and a false-positive
-// probability alpha = 2^-20, the NIST-recommended default:
-//   RCT cutoff  C = ceil(1 + (-log2(alpha) / H)) = ceil(1 + 20/1) = 21
-//   APT cutoff, window W = 512: using the normal approximation to the
-//   binomial tail (mean = W/2 = 256, sigma = sqrt(W/4) = 11.31, z for
-//   alpha = 2^-20 is ~6.36) gives cutoff ~= 256 + 6.36*11.31 = 328. This
-//   is a coarse stand-in for the exact tail sum in the spec - cheap
-//   enough for the AVR and conservative enough to still catch a
-//   genuinely stuck source.
+// Cutoffs assume a claimed per-bit min-entropy H = 1 (i.e. "does this
+// still look like a fair coin flip") and a false-positive probability
+// alpha = 2^-20, the NIST-recommended default. H = 1 is stricter than the
+// ~0.828 assessed in the README, so both tests trip earlier, not later,
+// than cutoffs derived from the assessed value would.
+//   RCT cutoff  C = 1 + ceil(-log2(alpha) / H) = 1 + 20 = 21
+//   APT cutoff, window W = 512: the smallest C for which
+//   P(Binomial(W-1, 1/2) >= C-1) <= 2^-20, computed exactly from the
+//   binomial tail, is C = 311 (actual false-alarm rate ~2^-20.2 per
+//   window). An earlier revision used 328 from a normal approximation
+//   with the wrong z (6.36 instead of ~4.76), which made the test less
+//   sensitive (false-alarm rate ~2^-33) than this comment claimed.
+//   SP 800-90B suggests W = 1024 for binary sources, but the raw pool is
+//   only 512 bits: a 1024-bit window could never reach its cutoff (~589)
+//   before the first seed is generated. W = 512 keeps the test able to
+//   fire within a single pool.
 #define RCT_CUTOFF   21
 #define APT_WINDOW   512
-#define APT_CUTOFF   328
+#define APT_CUTOFF   311
 
 volatile uint8_t  lastBitValue     = 0;
 volatile uint8_t  rctRunLength     = 0;
@@ -171,6 +178,19 @@ void runHealthChecks(uint8_t bit) {
   }
   aptWindowCount++;
   if (aptWindowCount >= APT_WINDOW) aptWindowCount = 0; // start next window
+}
+
+// Halts (power cycle required) if either health test has tripped. Called
+// on every pass while collecting, on every pass of the seed-length menu
+// (the ISR keeps testing bits after the pool fills, and a run that trips
+// there may have started inside the pool), and once more immediately
+// before generatePhrase(). Not called once words are on screen: bits
+// arriving after generation can't affect a seed that already exists, and
+// halting mid-transcription would only cost the user that seed.
+void haltIfHealthTestFailed() {
+  if (!healthTestFailed) return;
+  drawStatusLine("HEALTH TEST FAIL");
+  while (true) { delay(1000); } // halt - power cycle to retry
 }
 
 void geigerISR() {
@@ -524,10 +544,7 @@ void loop() {
       // Checked here rather than inside the ISR (which only sets the
       // flag) so a failing source halts before its output ever reaches
       // generatePhrase() - see runHealthChecks().
-      if (healthTestFailed) {
-        drawStatusLine("HEALTH TEST FAIL");
-        while (true) { delay(1000); } // halt - power cycle to retry
-      }
+      haltIfHealthTestFailed();
       if (poolBitIndex >= RAW_POOL_BITS) {
         state = STATE_MENU_LENGTH;
         drawMenuScreen();
@@ -535,6 +552,7 @@ void loop() {
       break;
 
     case STATE_MENU_LENGTH: {
+      haltIfHealthTestFailed();
       MenuAction action = readMenuAction();
 
       if (action == MENU_BACK) {
@@ -547,6 +565,7 @@ void loop() {
 
       } else if (action == MENU_SELECT) {
         waitForNavButtonsReleased();
+        haltIfHealthTestFailed(); // last check: bits kept arriving while waiting
         generatePhrase();
         state = STATE_SHOW_WORD;
         currentPage = 0;
@@ -788,6 +807,10 @@ void drawWordScreen() {
     snprintf(lineBuf, sizeof(lineBuf), "%2u %s", pos + 1, wordBuf);
     lcd.drawString(0, row, lineBuf);
   }
+
+  // Both buffers held seed words in plain text.
+  secureZero(wordBuf, sizeof(wordBuf));
+  secureZero(lineBuf, sizeof(lineBuf));
 }
 
 void drawDoneScreen() {
@@ -850,11 +873,15 @@ void generatePhrase() {
     wordIndices[w] = idx;
   }
 
-  // Wipe sensitive buffers we no longer need in RAM.
-  memset(entropyBytes, 0, sizeof(entropyBytes));
-  memset(checksumHash, 0, sizeof(checksumHash));
-  memset(poolCopy, 0, sizeof(poolCopy));
-  memset(conditioned, 0, sizeof(conditioned));
+  // Wipe sensitive buffers we no longer need in RAM. secureZero() rather
+  // than memset(): these locals are never read again, so the compiler
+  // treats a memset() of them as a dead store and deletes it (confirmed in
+  // the avr-gcc 7.3 -Os -flto build). The two SHA256 objects wipe their
+  // own state and buffered input in finalize().
+  secureZero(entropyBytes, sizeof(entropyBytes));
+  secureZero(checksumHash, sizeof(checksumHash));
+  secureZero(poolCopy, sizeof(poolCopy));
+  secureZero(conditioned, sizeof(conditioned));
 }
 
 // Clears the generated seed and its supporting state from RAM once the
@@ -862,7 +889,7 @@ void generatePhrase() {
 // entropy collection immediately so the device is ready to generate a
 // fresh seed rather than sitting in a dead-end wiped state.
 void wipeSeed() {
-  memset((void*)wordIndices, 0, sizeof(wordIndices));
+  secureZero(wordIndices, sizeof(wordIndices));
   wordCount      = 0;
   currentPage    = 0;
   poolBitIndex   = 0;
